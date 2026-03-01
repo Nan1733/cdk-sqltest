@@ -1,47 +1,138 @@
-# CDK マルチステージ テンプレート（最小構成）
+﻿# cdk-sqltest
 
-このディレクトリは新規プロジェクト用の最小テンプレートです。
+SQL Server の負荷テスト・監視を AWS 上で実験するための CDK プロジェクト（TypeScript）。
 
-## セットアップ
+---
+
+## 何をするプロジェクトか
+
+```
+[Lambda 負荷テスト] → (TCP 1433) → [EC2: SQL Server 2022]
+                                         ↓
+                                   [CloudWatch Agent]
+                                         ↓
+                                   [CloudWatch Metrics]
+```
+
+| リソース | 内容 |
+|---|---|
+| **VPC** | Public / Private サブネット × 2AZ、NAT Gateway 1つ |
+| **EC2** | Windows Server 2022 日本語版 + SQL Server 2022 Standard（`t3.xlarge`、100GB GP3） |
+| **CloudWatch Agent** | EC2 起動時に自動インストール。OS・SQL Server のメトリクスを **5秒間隔** で `Custom/SQLServer` ネームスペースへ送信 |
+| **Lambda** | VPC 内から SQL Server に接続し、`INSERT + SELECT` を大量実行して負荷をかける |
+
+### 収集メトリクス（抜粋）
+
+- **接続・ログイン**: User Connections / Logins per sec
+- **クエリ**: Batch Requests/sec / SQL Compilations/sec
+- **バッファ**: Buffer cache hit ratio / Page life expectancy
+- **ロック**: Lock Waits/sec / Deadlocks/sec
+- **OS**: CPU / メモリ / ディスク I/O
+
+---
+
+## デプロイ手順
 
 ```bash
-# このディレクトリの内容をプロジェクトルートにコピー
-cp -r _template/* /path/to/new-project/
-
-# 依存インストール（package.json, tsconfig.json, cdk.json はプロジェクトルートのものを使用）
-cd /path/to/new-project
 npm install
+npx cdk deploy -c env=dev --all
 ```
 
-## ディレクトリ構成
+EC2 の UserData（CloudWatch Agent インストール・SQL Server の初期設定）は起動後 **5〜10分** かかります。
 
-```
-bin/
-  cdk-templete.ts              # エントリポイント
-lib/
-  app-stage.ts                 # Stage → Stack の組み立て
-  sample-stack.ts              # サンプル Stack（置き換えて使う）
-aspects/
-  auto-naming.ts               # Name タグ自動付与 Aspect
-  index.ts                     # Aspect のバレルエクスポート
-params/
-  project-settings.ts          # 全環境共通のプロジェクト設定
-  types.ts                     # パラメータの型定義
-  index.ts                     # ステージマップ & getConfig()
-  environment/
-    dev.ts                     # dev 環境の設定値
-    prod.ts                    # prod 環境の設定値
+---
+
+## 負荷テストの実行方法
+
+### 1. 関数名の確認
+
+```bash
+aws cloudformation describe-stacks \
+  --stack-name dev-SqlServerTestStack \
+  --query "Stacks[0].Outputs[?OutputKey=='LoadTestFunctionName'].OutputValue" \
+  --output text
 ```
 
-## カスタマイズの流れ
+### 2. Lambda を呼び出す
 
-1. `params/types.ts` で環境差分のある型を定義
-2. `params/environment/*.ts` に各環境の値を設定
-3. `params/project-settings.ts` の `projectName` を変更
-4. `lib/` に Stack を作成し、`lib/app-stage.ts` で組み立てる
-5. `lib/sample-stack.ts` は不要になったら削除
+> AWS CLI v2 では `--cli-binary-format raw-in-base64-out` が必須です。
 
-Name タグは `AutoNamingAspect` により全リソースに自動付与されます。  
-命名規則: `{projectName}-{envName}-{cfnService}-{constructName}`
+```bash
+aws lambda invoke \
+  --function-name <上で確認した関数名> \
+  --payload '{"concurrency": 20, "iterations": 200}' \
+  --cli-binary-format raw-in-base64-out \
+  output.json
 
-詳細はプロジェクトルートの `README.md` を参照してください。
+cat output.json
+```
+
+| パラメータ | 説明 | デフォルト |
+|---|---|---|
+| `concurrency` | 同時接続数 | 10 |
+| `iterations` | ワーカー1つあたりのクエリ数 | 100 |
+
+---
+
+## SSM Session Manager での接続
+
+EC2 への RDP 不要で PowerShell に接続できます。
+
+```bash
+# インスタンス ID の確認
+aws cloudformation describe-stacks \
+  --stack-name dev-SqlServerTestStack \
+  --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" \
+  --output text
+
+# 接続
+aws ssm start-session --target <InstanceId>
+```
+
+---
+
+## UserData 初期化が失敗した場合の手動修正
+
+SSM で EC2 に接続し、以下の PowerShell を実行します。
+
+```powershell
+# 混合モード認証の有効化
+$sqlInstance = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL").MSSQLSERVER
+Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\$sqlInstance\MSSQLServer" -Name LoginMode -Value 2
+
+# SQL Server 再起動
+Restart-Service -Name 'MSSQLSERVER' -Force
+Start-Sleep -Seconds 15
+
+# テスト用ログイン・DB・テーブル作成
+Invoke-Sqlcmd -ServerInstance "localhost" -Query "CREATE LOGIN [testuser] WITH PASSWORD = N'P@ssw0rd2024!', CHECK_POLICY = OFF"
+Invoke-Sqlcmd -ServerInstance "localhost" -Query "CREATE DATABASE [loadtest]"
+Start-Sleep -Seconds 5
+Invoke-Sqlcmd -ServerInstance "localhost" -Database loadtest -Query "CREATE USER [testuser] FOR LOGIN [testuser]; ALTER ROLE [db_owner] ADD MEMBER [testuser]"
+Invoke-Sqlcmd -ServerInstance "localhost" -Database loadtest -Query "CREATE TABLE dbo.TestTable (Id INT IDENTITY(1,1) PRIMARY KEY, Data NVARCHAR(MAX), CreatedAt DATETIME2 DEFAULT GETDATE())"
+```
+
+---
+
+## コスト（東京リージョン、目安）
+
+> 実験が終わったらスタックを削除することを推奨。
+
+| リソース | 概算（時間あたり） | 備考 |
+|---|---|---|
+| EC2 `t3.xlarge` | 約 $0.27 | SQL Server Standard ライセンス込み |
+| NAT Gateway | 約 $0.062 | データ転送量別途 |
+| EBS 100GB GP3 | 約 $0.01 | |
+| CloudWatch カスタムメトリクス | 約 $0.01 | メトリクス数 × $0.30/月 |
+| Lambda | ほぼ $0 | 実行時のみ課金 |
+
+**月額の目安（起動しっぱなしの場合）: 約 $230〜250 / 月**
+実験のみなら数時間の起動で **$5 未満** に収まる想定。
+
+---
+
+## 削除
+
+```bash
+npx cdk destroy -c env=dev --all
+```

@@ -1,7 +1,7 @@
 import * as cdk from 'aws-cdk-lib/core';
 import { Construct } from 'constructs';
 import { StageConfig } from '../params';
-import { SampleStack } from './sample-stack';
+import { SqlServerTestStack } from './sqlserver-stack';
 import { AutoNamingAspect } from '../aspects';
 
 export interface AppStageProps extends cdk.StageProps {
@@ -16,6 +16,6 @@ export class AppStage extends cdk.Stage {
 
         cdk.Aspects.of(this).add(new AutoNamingAspect(config.envName));
 
-        new SampleStack(this, 'SampleStack', {});
+        new SqlServerTestStack(this, 'SqlServerTestStack', {});
     }
 }
